@@ -562,7 +562,398 @@ RocketMQ 支持两种消费模式：**Pull 模式** 和 **Push 模式** (本质�
 
 ---
 
-## 十、关键设计总结
+## 十、存储设计细节
+
+本章节深入分析 RocketMQ 存储引擎内部的设计细节，包括文件布局、内存映射机制、刷盘策略、消息分发、文件生命周期管理等。
+
+### 10.1 文件目录结构
+
+```
+${user.home}/store/                          # storePathRootDir
+├── commitlog/                               # CommitLog 文件目录
+│   ├── 00000000000000000000                 # 第 1 个文件 (文件名=起始 offset)
+│   ├── 00000000001073741824                 # 第 2 个文件 (偏移 1GB)
+│   └── ...
+├── consumequeue/                            # ConsumeQueue 文件目录
+│   └── TopicA/                              # 按 Topic 分目录
+│       ├── 0/                               # QueueId = 0
+│       │   ├── 00000000000000000000         # ConsumeQueue 文件
+│       │   └── ...
+│       └── 1/                               # QueueId = 1
+│           └── ...
+├── index/                                   # IndexFile 文件目录
+│   ├── 20240101080000000                    # 文件名=创建时间戳
+│   └── ...
+├── checkpoint                               # 刷盘检查点
+├── abort                                    # 异常退出标记
+└── config/                                  # 运行时配置持久化
+    ├── topics.json
+    ├── consumerOffset.json
+    └── ...
+```
+
+### 10.2 MappedFile — 内存映射文件
+
+MappedFile 是所有存储文件的底层抽象，基于 `FileChannel.map()` 实现 mmap 内存映射。
+
+```
+                         DefaultMappedFile
+┌────────────────────────────────────────────────────────────────────┐
+│                                                                    │
+│  fileFromOffset   文件名 = 全局起始偏移量 (如 00000000001073741824)   │
+│  fileSize         文件大小 (CommitLog 默认 1GB)                      │
+│                                                                    │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │               MappedByteBuffer (mmap)                       │   │
+│  │                                                             │   │
+│  │   FileChannel.map(READ_WRITE, 0, fileSize)                  │   │
+│  │                                                             │   │
+│  │   ┌──────────┬──────────────────┬──────────┬─────────────┐  │   │
+│  │   │ flushed  │    committed     │  wrote   │   空闲区域   │  │   │
+│  │   │ Position │    Position      │ Position │             │  │   │
+│  │   └──────────┴──────────────────┴──────────┴─────────────┘  │   │
+│  │   0                                                 fileSize│   │
+│  └─────────────────────────────────────────────────────────────┘   │
+│                                                                    │
+│  三个关键位置指针 (AtomicIntegerFieldUpdater 原子更新):               │
+│  • wrotePosition:     数据已写到的位置                               │
+│  • committedPosition: 已提交到 FileChannel 的位置 (TransientStore)   │
+│  • flushedPosition:   已刷盘的位置                                   │
+│                                                                    │
+│  引用计数: hold() / release() 控制并发安全的文件访问                   │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+**关键配置** (`MessageStoreConfig`):
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `mappedFileSizeCommitLog` | 1GB (1024×1024×1024) | CommitLog 单文件大小 |
+| `mappedFileSizeConsumeQueue` | 300000 × 20B ≈ 5.7MB | ConsumeQueue 单文件大小 |
+| `maxHashSlotNum` | 5,000,000 | IndexFile Hash 槽数 |
+| `maxIndexNum` | 20,000,000 | IndexFile 最大索引条数 |
+
+### 10.3 MappedFileQueue — 文件队列管理
+
+```
+          MappedFileQueue
+┌───────────────────────────────────────────────────────────┐
+│                                                           │
+│  CopyOnWriteArrayList<MappedFile> mappedFiles             │
+│                                                           │
+│  ┌───────────┐  ┌───────────┐  ┌───────────┐             │
+│  │MappedFile │→ │MappedFile │→ │MappedFile │→ ...        │
+│  │ offset=0  │  │ offset=1G │  │ offset=2G │             │
+│  │ (已满)     │  │ (已满)     │  │ (写入中)   │             │
+│  └───────────┘  └───────────┘  └───────────┘             │
+│                                                           │
+│  flushedWhere:   全局已刷盘位置                             │
+│  committedWhere: 全局已提交位置                             │
+│                                                           │
+│  getLastMappedFile(): 获取最后一个文件 (当前写入)            │
+│  getLastMappedFile(0): 如果已满, 自动创建新文件              │
+│  findMappedFileByOffset(): 二分查找定位到指定 offset 的文件  │
+│                                                           │
+│  AllocateMappedFileService: 异步预创建文件 (下一个文件)      │
+│  避免写满后同步创建导致的延迟抖动                            │
+└───────────────────────────────────────────────────────────┘
+```
+
+### 10.4 CommitLog 消息格式
+
+每条消息在 CommitLog 中的存储格式（变长记录）:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                      CommitLog 单条消息格式                              │
+├──────────────┬──────────────────────────────────────────────────────────┤
+│ 字段          │ 大小                                                     │
+├──────────────┼──────────────────────────────────────────────────────────┤
+│ TOTALSIZE    │ 4 Bytes    消息总长度                                     │
+│ MAGICCODE    │ 4 Bytes    魔数 (0xdaa320a7 正常消息 / 0xcbd43194 文件尾) │
+│ BODYCRC      │ 4 Bytes    消息体 CRC32 校验码                            │
+│ QUEUEID      │ 4 Bytes    逻辑队列 ID                                   │
+│ FLAG         │ 4 Bytes    标志位                                         │
+│ QUEUEOFFSET  │ 8 Bytes    逻辑队列偏移量                                 │
+│ PHYSICALOFFSET│ 8 Bytes    物理偏移量 (在 CommitLog 中的绝对位置)          │
+│ SYSFLAG      │ 4 Bytes    系统标志 (压缩/事务/多Tag等)                   │
+│ BORNTIMESTAMP│ 8 Bytes    消息在 Producer 端的创建时间                    │
+│ BORNHOST     │ 8/20 Bytes Producer 地址 (IPv4=8B / IPv6=20B)            │
+│ STORETIMESTAMP│ 8 Bytes    消息在 Broker 端的存储时间                     │
+│ STOREHOST    │ 8/20 Bytes Broker 地址                                   │
+│ RECONSUMETIMES│ 4 Bytes   重新消费次数                                   │
+│ PreparedTransactionOffset│ 8 Bytes 事务消息偏移量                        │
+│ BODY         │ 4+N Bytes  bodyLength(4B) + body(N B)                   │
+│ TOPIC        │ 1/2+M Bytes topicLength(1/2B) + topic(M B)             │
+│ PROPERTIES   │ 2+P Bytes  propertiesLength(2B) + properties(P B)      │
+└──────────────┴──────────────────────────────────────────────────────────┘
+
+V1 版本: Topic 长度用 1 Byte (最大 127 字符)
+V2 版本: Topic 长度用 2 Bytes (最大 32767 字符, 自动升级)
+```
+
+### 10.5 ConsumeQueue 索引结构
+
+ConsumeQueue 作为 CommitLog 的逻辑索引，每条记录定长 20 Bytes:
+
+```
+┌───────────────────────────────────────────────────────────────────┐
+│                    ConsumeQueue 文件布局                           │
+│                                                                   │
+│  路径: consumequeue/{Topic}/{QueueId}/00000000000000000000         │
+│  每个文件存储 30 万条记录 (300000 × 20B ≈ 5.7MB)                    │
+│                                                                   │
+│  单条记录 (20 Bytes):                                              │
+│  ┌──────────────────────┬──────────────┬──────────────────────┐   │
+│  │ CommitLog Offset     │  Body Size   │  Tag HashCode        │   │
+│  │     (8 Bytes)        │  (4 Bytes)   │    (8 Bytes)         │   │
+│  └──────────────────────┴──────────────┴──────────────────────┘   │
+│                                                                   │
+│  CommitLog Offset: 消息在 CommitLog 中的物理偏移量                  │
+│  Body Size:        消息体大小 (用于从 CommitLog 读取)               │
+│  Tag HashCode:     消息 Tag 的 Hash 值 (Broker 端快速过滤)         │
+│                                                                   │
+│  消费者根据 ConsumeQueue Offset (逻辑位移) 定位:                    │
+│    物理位置 = ConsumeQueue Offset × 20                             │
+│  然后取出 CommitLog Offset → 到 CommitLog 中读取完整消息            │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+### 10.6 IndexFile Hash 索引结构
+
+IndexFile 支持按 Message Key 和时间范围查询消息:
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                      IndexFile 文件布局                               │
+│                                                                      │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │                  Index Header (40 Bytes)                      │    │
+│  │  beginTimestamp(8) | endTimestamp(8) | beginPhyOffset(8)      │    │
+│  │  endPhyOffset(8) | hashSlotCount(4) | indexCount(4)          │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │              Hash Slot Table (默认 500 万个槽)                 │    │
+│  │                                                              │    │
+│  │  每个 Slot 4 Bytes, 存储该 Slot 最新的 Index 序号              │    │
+│  │  ┌──────┬──────┬──────┬──────┬──────────────────────────┐    │    │
+│  │  │Slot 0│Slot 1│Slot 2│ ...  │  Slot N (N=hashSlotNum-1)│    │    │
+│  │  │ 4B   │ 4B   │ 4B   │      │  4B                      │    │    │
+│  │  └──────┴──────┴──────┴──────┴──────────────────────────┘    │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │              Index Data (默认 2000 万条)                       │    │
+│  │                                                              │    │
+│  │  每条 Index 20 Bytes:                                         │    │
+│  │  ┌──────────┬──────────────┬──────────┬───────────────┐      │    │
+│  │  │Key Hash  │ Phy Offset   │Time Diff │Next Index Pos │      │    │
+│  │  │  (4B)    │   (8B)       │  (4B)    │    (4B)       │      │    │
+│  │  └──────────┴──────────────┴──────────┴───────────────┘      │    │
+│  │                                                              │    │
+│  │  Hash 冲突通过 Next Index Pos 形成链表                         │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│                                                                      │
+│  查询流程:                                                            │
+│  1. keyHash = hash(key)                                              │
+│  2. slotPos = keyHash % hashSlotNum                                  │
+│  3. 从 Slot 取出最新 Index 序号                                       │
+│  4. 遍历链表, 匹配 keyHash + 时间范围                                 │
+│  5. 返回匹配的 phyOffset 列表                                        │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 10.7 刷盘机制
+
+```
+                              写入路径
+                                │
+              ┌─────────────────┼─────────────────────┐
+              │                 │                     │
+              ▼                 ▼                     ▼
+  ┌────── 普通模式 ──────┐  ┌── TransientStorePool 模式 ──┐
+  │                      │  │                             │
+  │  Producer            │  │  Producer                   │
+  │    │                 │  │    │                        │
+  │    ▼                 │  │    ▼                        │
+  │  MappedByteBuffer    │  │  WriteBuffer (堆外直接内存)  │
+  │  (mmap 页缓存)       │  │  (mlock 锁定, 不被换出)      │
+  │    │                 │  │    │                        │
+  │    │  flush()        │  │    │  commit()              │
+  │    │  (刷页缓存到磁盘) │  │    ▼                        │
+  │    ▼                 │  │  FileChannel                │
+  │  磁盘                │  │    │                        │
+  │                      │  │    │  flush()               │
+  │                      │  │    ▼                        │
+  │                      │  │  磁盘                       │
+  └──────────────────────┘  └─────────────────────────────┘
+
+  TransientStorePool 模式:
+  - 预分配 N 个 (默认 5) 与 CommitLog 同大小的 DirectByteBuffer
+  - 使用 mlock 锁定内存, 避免被 OS 换出到 swap
+  - 写入先到 WriteBuffer → commit 到 FileChannel → flush 到磁盘
+  - 好处: 读写分离, mmap 只用于读, 避免写入阻塞读取的页缓存抖动
+```
+
+**两种刷盘策略对比**:
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                                                                     │
+│  SYNC_FLUSH (同步刷盘)                                               │
+│  ┌─────────────────────────────────────────────────────────────┐    │
+│  │ GroupCommitService                                           │    │
+│  │                                                             │    │
+│  │ • 生产者线程提交 GroupCommitRequest (含期望刷盘 offset)       │    │
+│  │ • 刷盘线程批量处理: requestsWrite / requestsRead 双缓冲交换  │    │
+│  │ • 每次刷盘后唤醒所有已满足条件的等待线程                      │    │
+│  │ • 超时时间: syncFlushTimeout (默认 5s)                       │    │
+│  │ • 可靠性最高, 性能较低                                       │    │
+│  └─────────────────────────────────────────────────────────────┘    │
+│                                                                     │
+│  ASYNC_FLUSH (异步刷盘)                                              │
+│  ┌─────────────────────────────────────────────────────────────┐    │
+│  │ FlushRealTimeService                                        │    │
+│  │                                                             │    │
+│  │ • 后台线程定时刷盘, 间隔: flushIntervalCommitLog (默认 500ms) │    │
+│  │ • 脏页阈值: flushCommitLogLeastPages (默认 4 页 = 16KB)      │    │
+│  │ • 最长不刷盘间隔: flushCommitLogThoroughInterval (默认 10s)   │    │
+│  │ • 写入完成即返回, 不等待刷盘, 性能最高                        │    │
+│  └─────────────────────────────────────────────────────────────┘    │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+### 10.8 ReputMessageService — 消息分发
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                   ReputMessageService                             │
+│                                                                  │
+│  后台线程, 每 1ms 检查一次 CommitLog 是否有新消息                   │
+│                                                                  │
+│  reputFromOffset ────────────────────► CommitLog.maxOffset        │
+│  (已分发位置)                           (已写入位置)                │
+│        │                                                         │
+│        │  持续追赶                                                 │
+│        ▼                                                         │
+│  ┌──────────────────────────────────────┐                        │
+│  │ 1. commitLog.getData(reputFromOffset) │                        │
+│  │    从 CommitLog 读取新写入的消息        │                        │
+│  │                                       │                        │
+│  │ 2. checkMessageAndReturnSize()        │                        │
+│  │    解析消息, 构造 DispatchRequest      │                        │
+│  │    (包含 topic, queueId, offset,       │                        │
+│  │     tagsCode, keys, commitLogOffset)  │                        │
+│  │                                       │                        │
+│  │ 3. doDispatch(dispatchRequest)         │                        │
+│  │    分发到各个 Dispatcher:              │                        │
+│  │    ┌─────────────────────────────┐    │                        │
+│  │    │ CommitLogDispatcherBuild-   │    │                        │
+│  │    │   ConsumeQueue              │────┼──► ConsumeQueue        │
+│  │    ├─────────────────────────────┤    │                        │
+│  │    │ CommitLogDispatcherBuild-   │    │                        │
+│  │    │   Index                     │────┼──► IndexFile           │
+│  │    ├─────────────────────────────┤    │                        │
+│  │    │ CommitLogDispatcherCalc-    │    │                        │
+│  │    │   BitMap (可选, SQL过滤)     │────┼──► ConsumeQueueExt     │
+│  │    └─────────────────────────────┘    │                        │
+│  │                                       │                        │
+│  │ 4. notifyMessageArriveIfNecessary()   │                        │
+│  │    唤醒长轮询中等待的 Consumer 请求     │                        │
+│  └──────────────────────────────────────┘                        │
+│                                                                  │
+│  ConcurrentReputMessageService: 并发版本, 使用线程池并行分发       │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+### 10.9 文件生命周期管理
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                      文件清理机制                                     │
+│                                                                      │
+│  CleanCommitLogService (每 10s 运行一次)                              │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ 触发条件 (满足任一即触发):                                       │  │
+│  │ • 到达删除时间点 (deleteWhen, 默认凌晨 4 点)                     │  │
+│  │ • 磁盘使用率 > diskMaxUsedSpaceRatio (默认 75%)                  │  │
+│  │ • 磁盘使用率 > diskSpaceCleanForciblyRatio (默认 85%, 强制删除)  │  │
+│  │ • 手动触发                                                      │  │
+│  │                                                                 │  │
+│  │ 删除规则:                                                        │  │
+│  │ • 文件最后修改时间 > fileReservedTime (默认 72 小时)              │  │
+│  │ • 每次最多删除 deleteFileBatchMax (默认 10) 个文件                │  │
+│  │ • 间隔 deleteCommitLogFilesInterval (默认 100ms) 删除下一个       │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                                                      │
+│  CleanConsumeQueueService (跟随 CommitLog 清理)                      │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ • 清理 ConsumeQueue 中指向已删除 CommitLog 区域的过期记录       │  │
+│  │ • 同时清理对应的 IndexFile                                      │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                                                      │
+│  文件预热 (warmMapedFileEnable):                                      │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ • 新创建的 CommitLog 文件, 预写每页的第一个字节                  │  │
+│  │ • 触发 OS 的页面预分配, 避免首次写入的 Page Fault 延迟            │  │
+│  │ • 使用 madvise(MADV_WILLNEED) 提示 OS 预读                     │  │
+│  │ • 使用 mlock 锁定内存页 (可选)                                   │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 10.10 写入并发控制
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                       两级锁机制                                      │
+│                                                                      │
+│  第一级: topicQueueLock (按 Topic+QueueId 分段锁)                     │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ • ConcurrentHashMap<topicQueueKey, Lock>                       │  │
+│  │ • 保证同一个 Queue 内的消息 Offset 顺序分配                     │  │
+│  │ • 不同 Queue 之间互不阻塞                                       │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                                                      │
+│  第二级: putMessageLock (全局写锁)                                    │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ • 可选 SpinLock 或 ReentrantLock (useReentrantLockWhenPut-)    │  │
+│  │   Message, 默认 ReentrantLock)                                 │  │
+│  │ • 保护 MappedFile.appendMessage() 的原子性                     │  │
+│  │ • SpinLock 适合写入竞争不激烈场景, 延迟更低                     │  │
+│  │ • ReentrantLock 适合高并发场景, 避免 CPU 空转                   │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                                                      │
+│  写入过程:                                                            │
+│  ┌────────┐   ┌────────────────┐   ┌──────────────────────────────┐ │
+│  │ 1. 加   │→ │ 2. 分配 Queue   │→ │ 3. 加 putMessageLock         │ │
+│  │ topic-  │  │    Offset       │  │    追加消息到 MappedFile      │ │
+│  │ Queue-  │  │                 │  │    释放 putMessageLock        │ │
+│  │ Lock    │  │                 │  │                              │ │
+│  └────────┘  └────────────────┘   └──────────────────────────────┘ │
+│                                                                      │
+│  写入编码: PutMessageThreadLocal (每线程独立的 Encoder Buffer)        │
+│  避免线程间共享编码缓冲区, 减少锁竞争                                  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 10.11 关键性能优化总结
+
+| 优化手段 | 实现 | 效果 |
+|---------|------|------|
+| 顺序写 | 所有 Topic 消息混合追加到 CommitLog | 将随机写转化为顺序写, 接近磁盘极限带宽 |
+| mmap 零拷贝 | MappedByteBuffer (内存映射) | 减少用户态/内核态数据拷贝 |
+| 文件预分配 | AllocateMappedFileService 异步创建下一个文件 | 避免写满时同步创建文件的延迟 |
+| 文件预热 | warmMappedFile: 预写每页 + madvise + mlock | 避免首次写入的 Page Fault |
+| TransientStorePool | 堆外内存池 + mlock | 读写分离, 避免页缓存抖动 |
+| ThreadLocal 编码 | PutMessageThreadLocal | 避免编码缓冲区的线程竞争 |
+| 分段锁 | topicQueueLock 按 Queue 粒度 | 不同 Queue 写入互不阻塞 |
+| 异步分发 | ReputMessageService 后台线程 | 写入路径不等待索引构建 |
+| 批量刷盘 | 异步模式按页/时间阈值批量刷 | 减少 fsync 调用次数 |
+| GroupCommit | 同步模式多请求合并刷盘 | 批量 fsync, 降低同步刷盘开销 |
+
+---
+
+## 十一、关键设计总结
 
 | 设计点 | 方案 | 优势 |
 |--------|------|------|
